@@ -98,12 +98,14 @@ p, code, pre,
 /* ── Focus ring propio ───────────────────────────────────────────────────────
    Solo con teclado (:focus-visible), nunca el outline azul del sistema.
    Doble anillo: uno del color del fondo que despega, otro de luz. */
+:where(a[href], button, input, textarea, select, [tabindex]:not([tabindex='-1'])) {
+  transition: box-shadow var(--ox-t-1) var(--ox-ease-soft);
+}
 :focus { outline: none; }
 :focus-visible {
   outline: none;
   box-shadow: 0 0 0 2px var(--ox-bg), 0 0 0 3.5px var(--ox-ring);
   border-radius: var(--ox-r-sm);
-  transition: box-shadow var(--ox-t-1) var(--ox-ease-soft);
 }
 
 /* ── Tipografía utilitaria ─────────────────────────────────────────────────── */
