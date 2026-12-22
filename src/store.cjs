@@ -70,19 +70,25 @@ async function ensureDirs(...extra) {
 }
 
 async function readJSON(file, fallback = null) {
-  try {
-    return JSON.parse(await fsp.readFile(file, 'utf8'));
-  } catch (err) {
-    if (err.code === 'ENOENT') return fallback;
-    // Un JSON corrupto no puede hacer desaparecer los datos en silencio: se
-    // aparta con marca de tiempo (queda para recuperar a mano) y se sigue.
-    if (err instanceof SyntaxError) {
-      const dead = `${file}.corrupto-${Date.now()}`;
-      await fsp.rename(file, dead).catch(() => {});
-      console.error(`[store] ${path.basename(file)} ilegible → ${path.basename(dead)}`);
-      return fallback;
+  for (let i = 0; ; i++) {
+    try {
+      return JSON.parse(await fsp.readFile(file, 'utf8'));
+    } catch (err) {
+      if (err.code === 'ENOENT') return fallback;
+      // Un JSON corrupto no puede hacer desaparecer los datos en silencio: se
+      // aparta con marca de tiempo (queda para recuperar a mano) y se sigue.
+      if (err instanceof SyntaxError) {
+        const dead = `${file}.corrupto-${Date.now()}`;
+        await fsp.rename(file, dead).catch(() => {});
+        console.error(`[store] ${path.basename(file)} ilegible → ${path.basename(dead)}`);
+        return fallback;
+      }
+      // Tomado por un instante (trampa 3): se reintenta. Si no se suelta, el
+      // error sube: quien lee no puede confundirlo con "no hay nada", que lo
+      // llevaría a escribir un archivo vacío encima de los datos.
+      if (TRANSIENT.has(err.code) && i < 4) { await sleep(30 * 2 ** i); continue; }
+      throw err;
     }
-    throw err;
   }
 }
 
@@ -122,6 +128,7 @@ async function writeJSONNow(file, data) {
 }
 
 const TRANSIENT = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function renameWithRetry(tmp, file, intentos = 5) {
   for (let i = 0; ; i++) {
@@ -133,9 +140,31 @@ async function renameWithRetry(tmp, file, intentos = 5) {
         await fsp.unlink(tmp).catch(() => {});   // no dejar basura si no hay vuelta
         throw err;
       }
-      await new Promise((r) => setTimeout(r, 30 * 2 ** i));   // 30, 60, 120, 240 ms
+      await sleep(30 * 2 ** i);   // 30, 60, 120, 240 ms
     }
   }
+}
+
+/* Borrar va en la misma fila que guardar: un guardado que venía de antes no
+   puede revivir lo borrado. Que no exista ya es estar borrado; tomado por otro
+   proceso (trampa 3) se reintenta; y si no se suelta, el error SUBE. Tragarlo
+   hacía que la app dijera «borrado» y el ítem volviera al reiniciar. */
+function removeFile(file) {
+  const prev = writeQueues.get(file) || Promise.resolve();
+  const next = prev.catch(() => {}).then(async () => {
+    for (let i = 0; ; i++) {
+      try { await fsp.unlink(file); return; } catch (err) {
+        if (err.code === 'ENOENT') return;
+        if (i >= 4 || !TRANSIENT.has(err.code)) throw err;
+        await sleep(30 * 2 ** i);
+      }
+    }
+  });
+  writeQueues.set(file, next);
+  next.catch(() => {}).finally(() => {
+    if (writeQueues.get(file) === next) writeQueues.delete(file);
+  });
+  return next;
 }
 
 /* ── Identificadores ─────────────────────────────────────────────────────────
@@ -167,7 +196,20 @@ function withDefaults(cfg) {
   return { ...DEFAULT_SETTINGS, ...cfg, schema: SCHEMA };
 }
 
-async function loadSettings() {
+/* Los ajustes van de a uno. Guardar es leer, mezclar y escribir, y la cola
+   de writeJSON solo ordena la escritura: dos guardados casi juntos (dos
+   switches tocados rápido, o la app guardando algo suyo mientras la persona
+   cambia un ajuste) leían el mismo archivo viejo, y el segundo escribía
+   encima sin el cambio del primero. En fila, cada uno lee lo que dejó el
+   anterior. Leer también hace la fila: así ve lo último que se guardó. */
+let settingsChain = Promise.resolve();
+function inLine(fn) {
+  const run = settingsChain.then(fn);
+  settingsChain = run.catch(() => {});
+  return run;
+}
+
+async function readSettings() {
   await ensureDirs();
   const raw = await readJSON(SETTINGS_FILE, null);
   if (!raw) {
@@ -177,12 +219,27 @@ async function loadSettings() {
   return withDefaults(migrate(raw));
 }
 
-/** Guarda un parche: solo las claves que mandás, el resto queda como estaba. */
-async function saveSettings(patch) {
-  const merged = withDefaults({ ...(await loadSettings()), ...patch });
-  await writeJSON(SETTINGS_FILE, merged);
-  return merged;
+const loadSettings = () => inLine(readSettings);
+
+/**
+ * Cambia los ajustes a partir de cómo están AHORA: `fn(actuales)` devuelve
+ * el parche, o nada para dejar el archivo como está. Es para lo que depende
+ * del valor de antes (sumar a una lista, alternar): calculado afuera de la
+ * fila, el valor de antes puede ya no ser el de ahora.
+ */
+function updateSettings(fn) {
+  return inLine(async () => {
+    const cur = await readSettings();
+    const patch = await fn(cur);
+    if (!patch) return cur;
+    const merged = withDefaults({ ...cur, ...patch });
+    await writeJSON(SETTINGS_FILE, merged);
+    return merged;
+  });
 }
+
+/** Guarda un parche: solo las claves que mandás, el resto queda como estaba. */
+const saveSettings = (patch) => updateSettings(() => patch);
 
 /* ── Documento suelto ────────────────────────────────────────────────────────
    Para lo que es uno solo: un borrador, un caché, el último estado de la UI. */
@@ -192,7 +249,7 @@ function doc(name, fallback = null) {
     file,
     read: () => readJSON(file, fallback),
     write: (data) => writeJSON(file, data),
-    remove: () => fsp.unlink(file).catch(() => {}),
+    remove: () => removeFile(file),
   };
 }
 
@@ -227,7 +284,7 @@ function collection(name) {
       return item;
     },
 
-    remove: (id) => fsp.unlink(fileOf(id)).catch(() => {}),
+    remove: (id) => removeFile(fileOf(id)),
 
     /** Id incremental legible (n-0001), derivado de lo que ya hay en disco. */
     async nextId(prefix = 'n') {
@@ -244,6 +301,6 @@ function collection(name) {
 module.exports = {
   ROOT, SETTINGS_FILE, SCHEMA, DEFAULT_SETTINGS,
   ensureDirs, readJSON, writeJSON, assertId,
-  loadSettings, saveSettings,
+  loadSettings, saveSettings, updateSettings,
   doc, collection,
 };
