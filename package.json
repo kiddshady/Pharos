@@ -11,6 +11,7 @@
     "dev": "electron . --dev",
     "test": "node test/tokens.test.mjs && node test/store.test.mjs && node test/format.test.mjs && node test/alfabeta.test.mjs",
     "smoke": "electron test/renderer.test.cjs",
+    "arranque": "electron test/arranque.cjs",
     "icono": "electron tools/icono.cjs",
     "dist": "electron-builder --win",
     "pack": "electron-builder --dir",

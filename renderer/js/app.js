@@ -2030,6 +2030,20 @@ function syncWindowColor() {
 
 /* ══ Arranque ════════════════════════════════════════════════════════════════ */
 
+/* El splash se va recién cuando ya hay algo pintado debajo. El doble rAF
+   garantiza que el navegador aplicó los estilos de la vista antes del fade.
+   Lo llaman las DOS salidas del arranque: es opaco y va por encima de todo, y
+   con el error pintado abajo la app parecía colgada en el logo. */
+function quitarSplash() {
+  raf2(() => {
+    const splash = document.getElementById('boot-splash');
+    if (!splash) return;
+    splash.style.opacity = '0';
+    splash.addEventListener('transitionend', () => splash.remove(), { once: true });
+    setTimeout(() => splash.remove(), 600);
+  });
+}
+
 async function boot() {
   Icons.mount(document);
   Tooltip.init();
@@ -2045,6 +2059,7 @@ async function boot() {
     // explicación es peor que un error feo.
     paint(empty({ icon: 'alert', title: 'No se pudo iniciar', text: err.message }));
     console.error(err);
+    quitarSplash();
     return;
   }
 
@@ -2063,15 +2078,7 @@ async function boot() {
   Router.onChange(moverIndicadorRail);
   Router.go('buscar');
 
-  // El splash se va recién cuando ya hay algo pintado debajo. El doble rAF
-  // garantiza que el navegador aplicó los estilos de la vista antes del fade.
-  raf2(() => {
-    const splash = document.getElementById('boot-splash');
-    if (!splash) return;
-    splash.style.opacity = '0';
-    splash.addEventListener('transitionend', () => splash.remove(), { once: true });
-    setTimeout(() => splash.remove(), 600);
-  });
+  quitarSplash();
 
   // El campo listo para escribir: abrir la app y teclear tiene que alcanzar.
   setTimeout(() => document.getElementById('campo')?.focus(), 260);
