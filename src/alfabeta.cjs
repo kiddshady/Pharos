@@ -308,7 +308,10 @@ function parseResultados(html) {
         tipo: 'producto',
         nombre,
         laboratorio: lab ? texto(lab[1]) : null,
-        slug: action,
+        /* Solo el nombre del archivo. El sitio manda el enlace a veces suelto
+           («x.html») y a veces con su ruta («/precio/x.html»), y tienen que ser
+           el mismo producto: del slug salen el favorito y la fila del carrito. */
+        slug: action.split('/').pop(),
         idL: campos.idL || null,
         patron: campos.patron,
       });

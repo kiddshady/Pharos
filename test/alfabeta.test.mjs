@@ -156,6 +156,9 @@ ok('y el afiliado es el que pone la parte grande, no la obra social',
 
 console.log('\n6. Basura adentro, nada de excepciones');
 
+// Desde diciembre de 2026 el sitio manda el enlace con su ruta: es el mismo producto.
+const conRuta = parseResultados(fixture('busqueda-producto').replace(/action="([\w-]+\.html)"/g, 'action="/precio/$1"'));
+ok('un enlace con ruta («/precio/x.html») da el mismo producto que suelto', JSON.stringify(conRuta) === JSON.stringify(prods));
 ok('una página vacía no explota', parseResultados('').length === 0);
 ok('una ficha vacía devuelve la forma esperada',
   parseFicha('').presentaciones.length === 0 && parseFicha('').nombre === '');
