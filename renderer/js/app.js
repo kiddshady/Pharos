@@ -89,9 +89,12 @@ const S = {
       expansión a productos. La vista muestra la expansión cuando existe. */
   busqueda: null,
   expansion: null,
-  cargando: false,
-  /** Si el esqueleto de carga ya se muestra (ver ESPERA_CARGANDO). */
-  cargaVisible: false,
+  /** Lo que está en viaje, por separado: la lista de Buscar y la ficha.
+      `visible` es si el esqueleto ya se muestra (ver ESPERA_CARGANDO). */
+  carga: {
+    lista: { turno: 0, activa: false, visible: false, timer: null },
+    ficha: { turno: 0, activa: false, visible: false, timer: null },
+  },
   /** El índice del buscador. No se guarda: cada arranque vuelve a producto,
       el nombre comercial, que es como Fran busca casi siempre. */
   modo: 'producto',
@@ -494,23 +497,39 @@ const PLACEHOLDER = {
    hasta que llega lo nuevo, y solo si tarda más de ESPERA_CARGANDO se cambia
    por el esqueleto. */
 const ESPERA_CARGANDO = 160;
-let timerCarga = null;
 
-function empezarCarga(pintar) {
-  S.cargando = true;
-  S.cargaVisible = false;
-  clearTimeout(timerCarga);
-  timerCarga = setTimeout(() => {
-    if (!S.cargando) return;
-    S.cargaVisible = true;
+/* La lista y la ficha cargan por separado, y cada pedido lleva su número. Una
+   respuesta solo vale si su pedido sigue siendo el último de los suyos: al
+   abrir X, volver y abrir Y (que ya estaba guardada), X llegaba después y su
+   ficha quedaba en pantalla bajo el nombre de Y — y de ahí al carrito, con el
+   precio de otro remedio. */
+function empezarCarga(que, pintar) {
+  const c = S.carga[que];
+  const turno = ++c.turno;
+  c.activa = true;
+  c.visible = false;
+  clearTimeout(c.timer);
+  c.timer = setTimeout(() => {
+    if (!c.activa || c.turno !== turno) return;
+    c.visible = true;
     pintar();
   }, ESPERA_CARGANDO);
+  return turno;
 }
 
-function terminarCarga() {
-  clearTimeout(timerCarga);
-  S.cargando = false;
-  S.cargaVisible = false;
+const vigente = (que, turno) => S.carga[que].turno === turno;
+
+function terminarCarga(que) {
+  const c = S.carga[que];
+  clearTimeout(c.timer);
+  c.activa = false;
+  c.visible = false;
+}
+
+/** Lo que esté en viaje deja de importar: cuando llegue, se descarta. */
+function abandonarCarga(que) {
+  S.carga[que].turno++;
+  terminarCarga(que);
 }
 
 async function buscar(patron, { forzar = false } = {}) {
@@ -521,26 +540,31 @@ async function buscar(patron, { forzar = false } = {}) {
   }
 
   const modo = S.modo;
-  empezarCarga(() => pintarBuscar());
+  const turno = empezarCarga('lista', () => pintarBuscar());
   S.expansion = null;
-  if (Router.name === 'buscar') pintarBuscar(termino); else Router.go('buscar');
+  if (Router.name !== 'buscar') Router.go('buscar');
+  /* El campo se pone al día ACÁ y no al llegar la respuesta: para entonces se
+     puede estar escribiendo otra cosa, y se la pisaba. */
+  pintarBuscar(termino);
 
   try {
     const r = await api.af.buscar({ modo, patron: termino, forzar });
+    if (!vigente('lista', turno)) return;
     S.busqueda = { ...r.datos, deCache: r.deCache, edad: r.edad };
     S.busqueda.items.forEach(recordarRef);
     await anotarHistorial({ modo, patron: termino, resultados: r.datos.items.length });
   } catch (err) {
+    if (!vigente('lista', turno)) return;
     S.busqueda = { modo, patron: termino, items: [], total: 0, error: err.message };
-  } finally {
-    terminarCarga();
-    pintarBuscar(termino);
   }
+  if (!vigente('lista', turno)) return;   // otra búsqueda empezó mientras se anotaba el historial
+  terminarCarga('lista');
+  pintarBuscar();
 }
 
 /** Abre una droga o un laboratorio: de la entrada del índice a sus productos. */
 async function expandir(item) {
-  empezarCarga(() => pintarBuscar());
+  const turno = empezarCarga('lista', () => pintarBuscar());
   S.expansion = { nombre: item.nombre, mde: item.mde, items: [] };
   pintarBuscar();
 
@@ -550,17 +574,18 @@ async function expandir(item) {
       id: item.idD || item.idL,
       patron: item.patron,
     });
+    if (!vigente('lista', turno)) return;
     S.expansion = {
       nombre: item.nombre, mde: item.mde,
       ...r.datos, deCache: r.deCache, edad: r.edad,
     };
     S.expansion.items.forEach(recordarRef);
   } catch (err) {
+    if (!vigente('lista', turno)) return;
     S.expansion = { nombre: item.nombre, mde: item.mde, items: [], error: err.message };
-  } finally {
-    terminarCarga();
-    pintarBuscar();
   }
+  terminarCarga('lista');
+  pintarBuscar();
 }
 
 async function abrirProducto(slug, { forzar = false } = {}) {
@@ -571,19 +596,20 @@ async function abrirProducto(slug, { forzar = false } = {}) {
   }
 
   S.ficha = null;
-  empezarCarga(() => pintarProducto());
+  const turno = empezarCarga('ficha', () => pintarProducto());
   if (Router.name === 'producto' && Router.param === slug) pintarProducto();
   else Router.go('producto', slug);
 
   try {
     const r = await api.af.ficha({ slug: ref.slug, idL: ref.idL, patron: ref.patron, forzar });
+    if (!vigente('ficha', turno)) return;
     S.ficha = { ...r.datos, deCache: r.deCache, edad: r.edad };
   } catch (err) {
+    if (!vigente('ficha', turno)) return;
     S.ficha = { error: err.message, nombre: ref.nombre };
-  } finally {
-    terminarCarga();
-    pintarProducto();
   }
+  terminarCarga('ficha');
+  pintarProducto();
 }
 
 /* ══ Barrido de precios ══════════════════════════════════════════════════════
@@ -722,7 +748,7 @@ function buscadorHTML(valor) {
 }
 
 function resultadosHTML() {
-  if (S.cargando && !S.barrido) return S.cargaVisible ? cargando() : null;
+  if (S.carga.lista.activa && !S.barrido) return S.carga.lista.visible ? cargando() : null;
 
   const vista = S.expansion || S.busqueda;
   if (!vista) {
@@ -921,9 +947,9 @@ function pintarProducto() {
 
   const crumbs = [{ label: 'Buscar', view: 'buscar' }, { label: ref.nombre || 'Producto' }];
 
-  if (S.cargando || !f) {
+  if (S.carga.ficha.activa || !f) {
     paint(head({ crumbs, title: ref.nombre || 'Cargando…' })
-      + `<div class="ox-scroll ox-grow">${S.cargaVisible ? cargando() : ''}</div>`);
+      + `<div class="ox-scroll ox-grow">${S.carga.ficha.visible ? cargando() : ''}</div>`);
     return;
   }
 
@@ -1906,7 +1932,7 @@ function acciones(a) {
 
   if (a === 'buscar') buscar(campo?.value);
   if (a === 'recargar') buscar(campo?.value || S.busqueda?.patron, { forzar: true });
-  if (a === 'volver') { S.expansion = null; pintarBuscar(); }
+  if (a === 'volver') { abandonarCarga('lista'); S.expansion = null; pintarBuscar(); }
   if (a === 'barrer') barrerPrecios((S.expansion || S.busqueda)?.items || []);
   if (a === 'cortar' && S.barrido) S.barrido.cortar = true;
   if (a === 'reintentar') abrirProducto(Router.param, { forzar: true });
