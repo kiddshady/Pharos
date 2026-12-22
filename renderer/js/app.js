@@ -152,9 +152,11 @@ function recordarRef(p) {
 }
 
 /** El slug es un nombre de archivo; el id de la colección tiene que pasar por
-    SAFE_ID del store (letras, números, guiones), así que se normaliza. */
-const idDe = (slug) => String(slug || '')
-  .replace(/\.html$/i, '').replace(/[^a-z0-9_-]/gi, '-').slice(0, 60);
+    SAFE_ID del store (letras, números, guiones), así que se normaliza.
+    Sin la ruta: lo que quedó en el caché de antes puede traer «/precio/x.html»,
+    y un id que empieza con guion el disco lo rechaza. */
+const idDe = (slug) => String(slug || '').split('/').pop()
+  .replace(/\.html$/i, '').replace(/^[^a-z0-9]+/i, '').replace(/[^a-z0-9_-]/gi, '-').slice(0, 60);
 
 const esFavorito = (slug) => S.favoritos.some((f) => f.id === idDe(slug));
 
@@ -175,6 +177,10 @@ function pintarEstrellas(slug) {
   });
 }
 
+/** Lo saca del disco. Si no se pudo lo avisa, y la fila se queda donde está. */
+const borrarFavorito = (id) => attempt(async () => { await favoritos.remove(id); return true; },
+  { errorTitle: 'No se pudo quitar de favoritos' });
+
 async function toggleFavorito(slug) {
   const ref = S.refs.get(slug);
   if (!ref) return;
@@ -186,9 +192,9 @@ async function toggleFavorito(slug) {
     if (Router.name === 'favoritos' && !ultimo) {
       const fila = [...document.querySelectorAll('.ox-listitem')]
         .find((el) => el.dataset.open === slug);
+      if (!await borrarFavorito(id)) return;
       await leave(fila, { kind: 'glide', remove: true, collapse: true });
-    }
-    await favoritos.remove(id);
+    } else if (!await borrarFavorito(id)) return;
     S.favoritos = S.favoritos.filter((f) => f.id !== id);
     if (Router.name === 'favoritos' && ultimo) aVacio(favoritosVacioHTML());
     Toast.show({
@@ -196,7 +202,8 @@ async function toggleFavorito(slug) {
       action: { label: 'Deshacer', run: () => restaurarFavorito(quitado) },
     });
   } else {
-    const guardado = await favoritos.save({ id, ...ref, guardadoEn: Date.now() });
+    const guardado = await attempt(() => favoritos.save({ id, ...ref, guardadoEn: Date.now() }), { errorTitle: 'No se pudo guardar en favoritos' });
+    if (!guardado) return;
     S.favoritos = [guardado, ...S.favoritos];
     Toast.show({ title: 'Guardado en favoritos', text: ref.nombre, icon: 'estrella' });
   }
@@ -563,9 +570,10 @@ async function buscar(patron, { forzar = false } = {}) {
 }
 
 /** Abre una droga o un laboratorio: de la entrada del índice a sus productos. */
-async function expandir(item) {
+async function expandir(item, { forzar = false } = {}) {
   const turno = empezarCarga('lista', () => pintarBuscar());
-  S.expansion = { nombre: item.nombre, mde: item.mde, items: [] };
+  // `item` queda a mano: es con lo que Actualizar vuelve a pedir esta misma lista.
+  S.expansion = { item, nombre: item.nombre, mde: item.mde, items: [] };
   pintarBuscar();
 
   try {
@@ -573,16 +581,17 @@ async function expandir(item) {
       mde: item.mde,
       id: item.idD || item.idL,
       patron: item.patron,
+      forzar,
     });
     if (!vigente('lista', turno)) return;
     S.expansion = {
-      nombre: item.nombre, mde: item.mde,
+      item, nombre: item.nombre, mde: item.mde,
       ...r.datos, deCache: r.deCache, edad: r.edad,
     };
     S.expansion.items.forEach(recordarRef);
   } catch (err) {
     if (!vigente('lista', turno)) return;
-    S.expansion = { nombre: item.nombre, mde: item.mde, items: [], error: err.message };
+    S.expansion = { item, nombre: item.nombre, mde: item.mde, items: [], error: err.message };
   }
   terminarCarga('lista');
   pintarBuscar();
@@ -621,10 +630,13 @@ async function abrirProducto(slug, { forzar = false } = {}) {
    Va de a uno (el cliente ya serializa y espacia), muestra en qué va, y se
    puede cortar en cualquier momento. */
 
+/** Le falta el precio: nunca se pidió, o se pidió y falló (eso se reintenta). */
+const faltaPrecio = (i) => !S.precios.has(i.slug) || !!S.precios.get(i.slug).fallo;
+
 async function barrerPrecios(items) {
   if (S.barrido) return;
 
-  const pendientes = items.filter((i) => i.tipo === 'producto' && !S.precios.has(i.slug));
+  const pendientes = items.filter((i) => i.tipo === 'producto' && faltaPrecio(i));
   if (!pendientes.length) {
     Toast.show({ title: 'Ya están todos', text: 'No quedan precios por traer.', icon: 'check' });
     return;
@@ -652,12 +664,15 @@ async function barrerPrecios(items) {
   }
 
   const cortado = S.barrido.cortar;
+  const fallos = pendientes.filter((i) => S.precios.get(i.slug)?.fallo).length;
   S.barrido = null;
   pintarSlotBarrido();
   Toast.show({
-    title: cortado ? 'Barrido interrumpido' : 'Precios listos',
-    text: cortado ? 'Quedó guardado lo que alcanzó a traer.' : 'Ya podés comparar la columna de precios.',
-    icon: cortado ? 'info' : 'check',
+    title: cortado ? 'Barrido interrumpido' : fallos ? 'Faltaron precios' : 'Precios listos',
+    text: cortado ? 'Quedó guardado lo que alcanzó a traer.'
+      : fallos ? `No se ${fallos === 1 ? 'pudo' : 'pudieron'} traer ${fallos}. El botón los vuelve a pedir.`
+        : 'Ya podés comparar la columna de precios.',
+    icon: cortado ? 'info' : fallos ? 'alert' : 'check',
   });
 }
 
@@ -767,7 +782,7 @@ function resultadosHTML() {
     return empty({
       icon: 'search',
       title: 'Sin coincidencias',
-      text: `El Manual no tiene nada para “${esc(vista.patron || vista.nombre || '')}”. Probá con menos letras.`,
+      text: `El Manual no tiene nada para “${vista.patron || vista.nombre || ''}”. Probá con menos letras.`,
     });
   }
 
@@ -806,7 +821,7 @@ function barridoHTML(vista) {
       </div>`;
   }
 
-  const faltan = vista.items.filter((i) => !S.precios.has(i.slug)).length;
+  const faltan = vista.items.filter(faltaPrecio).length;
   if (!faltan) {
     return `<span class="ox-meta">${Icons.svg('check', 'ox-icon--sm')} precios traídos</span>`;
   }
@@ -1391,7 +1406,7 @@ function filaCarrito(it) {
       <td class="ox-td--num" data-cell="unit">${unitarioHTML(it)}</td>
       <td class="ox-td--num ox-num ox-copyable" data-cell="sub"
           style="font-weight:var(--ox-w-semi);color:var(--ox-text)">${subtotalHTML(it)}</td>
-      <td class="ox-td--num ox-meta">${it.fecha ? esc(fechaCorta(it.fecha)) : '—'}</td>
+      <td class="ox-td--num ox-meta" data-cell="fecha">${vigenteHTML(it)}</td>
       <td class="ox-td--tight">
         <div class="ox-rowactions">
           <button class="ox-iconbtn ox-flashable" data-quitar="${id}" data-tip="Quitar del carrito">${Icons.svg('close')}</button>
@@ -1416,6 +1431,8 @@ function unitarioHTML(it) {
       ${distintoDeLista ? `<span class="ox-meta ox-num">lista ${esc(fmtPesos(it.precio))}</span>` : ''}
     </div>`;
 }
+
+const vigenteHTML = (it) => (it.fecha ? esc(fechaCorta(it.fecha)) : '—');
 
 function subtotalHTML(it) {
   const u = unitario(it);
@@ -1463,6 +1480,7 @@ function actualizarFila(it) {
   if (!tr) return;
   cambiarValor(tr.querySelector('[data-cell="unit"]'), unitarioHTML(it));
   cambiarValor(tr.querySelector('[data-cell="sub"]'), subtotalHTML(it));
+  cambiarValor(tr.querySelector('[data-cell="fecha"]'), vigenteHTML(it));
   swap(tr.querySelector('[data-cell="perdido"]'), perdidoHTML(it));
 }
 
@@ -1730,6 +1748,13 @@ function avisarDeVersion(u) {
 
 /* ══ Vista: Ajustes ══════════════════════════════════════════════════════════ */
 
+/** Las horas de vigencia. El 0 vale («consultar siempre»): con `|| 12` se
+    guardaba bien pero al volver a Ajustes decía 12. */
+const horasDeCache = () => {
+  const h = S.settings.cacheHoras;
+  return h != null && Number.isFinite(Number(h)) ? Number(h) : 12;
+};
+
 function viewAjustes() {
   const d = descuento();
 
@@ -1754,7 +1779,7 @@ function viewAjustes() {
         <div class="ox-card"><div class="ox-card__body">
           <div class="ox-kv">
             <span class="ox-kv__k">Vigencia</span>
-            <span class="ox-kv__v"><span class="ox-num" id="kv-horas">${Number(S.settings.cacheHoras) || 12}</span> h</span>
+            <span class="ox-kv__v"><span class="ox-num" id="kv-horas">${horasDeCache()}</span> h</span>
             <span class="ox-kv__k">Guardadas</span>
             <span class="ox-kv__v ox-num" id="kv-entradas">—</span>
             <span class="ox-kv__k">En disco</span>
@@ -1766,7 +1791,7 @@ function viewAjustes() {
               <label class="ox-field__label">Horas de vigencia</label>
               <div class="ox-stepper" id="st-horas">
                 <input class="ox-input ox-num" type="number" min="0" max="168" step="1"
-                       value="${Number(S.settings.cacheHoras) || 12}">
+                       value="${horasDeCache()}">
                 <div class="ox-stepper__btns">
                   <button class="ox-stepper__btn" data-step="up" tabindex="-1"><i data-icon="chevronUp"></i></button>
                   <button class="ox-stepper__btn" data-step="down" tabindex="-1"><i data-icon="chevronDown"></i></button>
@@ -1802,10 +1827,15 @@ function viewAjustes() {
 
   const st = document.getElementById('st-horas');
   if (st) {
-    bindStepper(st, async (valor) => {
-      S.settings = await api.settings.save({ cacheHoras: Math.max(0, Number(valor) || 0) });
-      const kv = document.getElementById('kv-horas');
-      setText(kv, S.settings.cacheHoras);
+    bindStepper(st);
+    // `change`, como el descuento: así también cuenta lo escrito a mano.
+    st.addEventListener('change', async (e) => {
+      const horas = Math.min(168, Math.max(0, Math.round(Number(e.target.value)) || 0));
+      e.target.value = horas;
+      const s = await attempt(() => api.settings.save({ cacheHoras: horas }), { errorTitle: 'No se pudo guardar la vigencia' });
+      if (!s) return;
+      S.settings = s;
+      setText(document.getElementById('kv-horas'), horasDeCache());
     });
   }
 
@@ -1921,7 +1951,8 @@ function wireShell() {
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' && e.key !== ' ') return;
     const fila = e.target.closest?.('[data-open],[data-expandir],[data-rebuscar]');
-    if (!fila) return;
+    // Parado en la estrella de la fila, Enter es de la estrella: abría la ficha.
+    if (!fila || e.target.closest('button, input')) return;
     e.preventDefault();
     fila.click();
   });
@@ -1931,7 +1962,11 @@ function acciones(a) {
   const campo = document.getElementById('campo');
 
   if (a === 'buscar') buscar(campo?.value);
-  if (a === 'recargar') buscar(campo?.value || S.busqueda?.patron, { forzar: true });
+  if (a === 'recargar') {
+    // Adentro de una droga se actualiza ESA lista; volvía a buscar y te sacaba.
+    if (S.expansion?.item) expandir(S.expansion.item, { forzar: true });
+    else buscar(campo?.value || S.busqueda?.patron, { forzar: true });
+  }
   if (a === 'volver') { abandonarCarga('lista'); S.expansion = null; pintarBuscar(); }
   if (a === 'barrer') barrerPrecios((S.expansion || S.busqueda)?.items || []);
   if (a === 'cortar' && S.barrido) S.barrido.cortar = true;
@@ -1952,8 +1987,8 @@ async function borrarHistorial() {
     danger: true,
   });
   if (!ok) return;
+  if (!await attempt(() => api.doc.write(HISTORIAL, []), { errorTitle: 'No se pudo vaciar el historial' })) return;
   S.historial = [];
-  await attempt(() => api.doc.write(HISTORIAL, []));
   updateChrome();
   if (Router.name === 'historial') aVacio(historialVacioHTML());
   Toast.show({ title: 'Historial vacío', icon: 'trash' });
@@ -1968,9 +2003,10 @@ async function vaciarCache() {
   });
   if (!ok) return;
   const n = await attempt(() => api.cache.vaciar(), { errorTitle: 'No se pudo vaciar' });
+  if (n == null) return;
   S.precios.clear();
   refrescarEstadoCache();
-  Toast.show({ title: 'Listo', text: `${n} ${plural(n, 'consulta borrada', 'consultas borradas')}`, icon: 'trash' });
+  Toast.show({ title: 'Listo', text: `${plural(n, 'consulta borrada', 'consultas borradas')}`, icon: 'trash' });
 }
 
 /** Todo lo que vive fuera de la vista: statusbar y contadores del rail. */

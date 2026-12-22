@@ -26,18 +26,28 @@ for (const n of ['lenta', 'rapida']) {
   fs.writeFileSync(path.join(DATA, 'favoritos', `${n}.json`), JSON.stringify({ id: n, ...item(n), guardadoEn: 1 }));
 }
 const PRECIO = { lenta: 11111, rapida: 22222 };
+let fecha = '2026-12-01';
+let falla = false;
+let forzadas = 0;
 
 app.whenReady().then(async () => {
   require(path.join(ROOT, 'src', 'ipc.cjs')).register();
-  const falso = (canal, fn) => { ipcMain.removeHandler(canal); ipcMain.handle(canal, async (_e, a) => ({ ok: true, data: await fn(a) })); };
+  const falso = (canal, fn) => { ipcMain.removeHandler(canal); ipcMain.handle(canal, async (_e, a) => { try { return { ok: true, data: await fn(a) }; } catch (err) { return { ok: false, error: err.message }; } }); };
   falso('af:buscar', async ({ patron, modo }) => {
     await sleep(patron === 'primera' ? 900 : 60);
+    if (patron.includes('&')) return { datos: { modo, patron, total: 0, items: [] }, deCache: false, edad: 0 };
+    if (modo === 'droga') return { datos: { modo, patron, total: 1, items: [{ tipo: 'indice', mde: 'droga', idD: '7', patron, nombre: 'IBUPROFENO' }] }, deCache: false, edad: 0 };
     return { datos: { modo, patron, total: 2, items: patron === 'primera' ? [item('vieja')] : [item('lenta'), item('rapida')] }, deCache: false, edad: 0 };
+  });
+  falso('af:productos', async ({ forzar }) => {
+    if (forzar) forzadas++;
+    return { datos: { total: 1, items: [item('ibu-uno')] }, deCache: false, edad: 0 };
   });
   falso('af:ficha', async ({ slug }) => {
     const n = slug.replace('.html', '');
+    if (falla) throw new Error('sin red');
     await sleep(n === 'lenta' ? 1200 : 30);
-    return { datos: { nombre: n.toUpperCase(), laboratorio: 'LAB', droga: null, accion: null, presentaciones: [{ descripcion: 'comp.x 30', precio: PRECIO[n], fecha: '2026-12-01', coberturas: [], condicion: null }] }, deCache: false, edad: 0 };
+    return { datos: { nombre: n.toUpperCase(), laboratorio: 'LAB', droga: null, accion: null, presentaciones: [{ descripcion: 'comp.x 30', precio: PRECIO[n], fecha, coberturas: [], condicion: null }] }, deCache: false, edad: 0 };
   });
 
   const win = new BrowserWindow({ x: -20000, y: -20000, width: 1200, height: 800, frame: false, show: false,
@@ -76,6 +86,55 @@ app.whenReady().then(async () => {
   await sleep(700);
   const carrito = JSON.parse(fs.existsSync(path.join(DATA, 'carrito.json')) ? fs.readFileSync(path.join(DATA, 'carrito.json'), 'utf8') : '{"items":[]}').items;
   ok('y al carrito va ese remedio con su precio', carrito.length === 1 && carrito[0].slug === 'rapida.html' && carrito[0].precio === 22222, JSON.stringify(carrito));
+  /* ── Lo que la vista dice después de actualizar ─────────────────────────── */
+  fecha = '2026-12-20'; PRECIO.rapida = 33333;
+  await click('[data-view="carrito"]');
+  await sleep(500);
+  await click('[data-action="refrescar-carrito"]');
+  await sleep(900);
+  const fila = await texto('tr[data-item]');
+  ok('Actualizar precios cambia también la fecha de vigencia', fila.includes('20/12') && fila.includes('33.333'), fila.replace(/\s+/g, ' '));
+
+  await click('[data-view="buscar"]');
+  await sleep(400);
+  await buscar('nada & nadie');
+  await sleep(500);
+  ok('un & en la búsqueda se lee como &', (await texto('#resultados-buscar')).includes('nada & nadie'), await texto('#resultados-buscar'));
+
+  await buscar('segunda');
+  await sleep(600);
+  falla = true;
+  await click('[data-action="barrer"]');
+  await sleep(900);
+  ok('un precio que falló se puede volver a pedir', /Traer precios \(2\)/.test(await texto('[data-slot-barrido]')), await texto('[data-slot-barrido]'));
+  falla = false;
+  await click('[data-action="barrer"]');
+  await sleep(2200);
+  ok('y a la segunda llega', /precios traídos/.test(await texto('[data-slot-barrido]')), await texto('[data-slot-barrido]'));
+
+  await js(`document.querySelector('#view [data-fav="lenta.html"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); 0`);
+  await sleep(300);
+  ok('Enter en la estrella no abre la ficha', await js(`!!document.getElementById('campo')`));
+
+  await js(`document.querySelector('#seg-modo [data-value="droga"]').click(); 0`);
+  await buscar('ibu');
+  await sleep(500);
+  await click('[data-expandir]');
+  await sleep(500);
+  await click('[data-action="recargar"]');
+  await sleep(500);
+  ok('Actualizar adentro de una droga se queda ahí y la vuelve a pedir', forzadas === 1 && await js(`!!document.querySelector('[data-action="volver"]')`), String(forzadas));
+
+  await click('[data-view="ajustes"]');
+  await sleep(500);
+  await js(`(() => { const i = document.querySelector('#st-horas input'); i.value = '0'; i.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+  await sleep(300);
+  await click('[data-view="buscar"]');
+  await sleep(400);
+  await click('[data-view="ajustes"]');
+  await sleep(500);
+  ok('0 horas de vigencia sigue diciendo 0', (await js(`document.querySelector('#st-horas input').value`)) === '0' && (await texto('#kv-horas')) === '0');
+
   ok('sin errores en la consola', errores.length === 0, errores.join(' | '));
   salir(fail ? 1 : 0);
 }).catch((e) => { console.log('ABORTADO', e); salir(3); });
